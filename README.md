@@ -90,6 +90,10 @@ cargo install --locked --git https://github.com/l0ng-ai/openidea --tag v0.1.56 i
 cargo test               # heartbeat rules, arguments, status bar; runs against the SDK's mock host
 openidea-plugin build    # builds dist/plugin.wasm and checks the package as installing would
 openidea-plugin link     # loads this folder into OpenIDEA; after each build, use Reload from disk
+
+# A release: builds, signs and checks dist/<id>-<version>.oiplugin and prints its SHA-256.
+# It rewrites local paths in the compiled code, so the package carries no home folder or user name.
+./release.sh path/to/publisher.key
 ```
 
 Code layout:
