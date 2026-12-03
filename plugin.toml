@@ -1,0 +1,64 @@
+id = "whoisnaisu.wakatime"
+name = "WakaTime"
+version = "0.1.0"
+description = "Sends your coding activity in OpenIDEA to WakaTime through wakatime-cli, as WakaTime's plugins for other editors do, and shows today's coding time in the status bar."
+authors = ["whoisnaisu"]
+license = "Apache-2.0"
+change-notes = "0.1.0: first release. Heartbeats from opening, focusing, editing and saving files; today's coding time in the status bar; Set API Key, Open Dashboard, Pause/Resume Tracking."
+categories = ["tools"]
+# 1.19: the reasons below; 1.15: caret-moved; 1.14: the status bar menu.
+engines.openidea = "^1.19"
+wasm = "dist/plugin.wasm"
+# File events load the code (and keep coming after an idle reclaim). The
+# schedule retries heartbeats that could not be sent and refreshes today's
+# total; commands load it too.
+activation = [
+    "on-event:file-opened",
+    "on-event:file-saved",
+    "on-event:editor-focused",
+    "on-schedule:300",
+    "on-command:*",
+]
+
+[capabilities]
+required = ["events", "project.read", "storage", "process:wakatime-cli"]
+
+[capabilities.reasons]
+"events" = "Notices when you open, focus, edit (the caret moves) and save files: the activity WakaTime counts."
+"project.read" = "Finds which open project a file belongs to, so WakaTime files the time under that project."
+"storage" = "Remembers the last heartbeat, heartbeats still waiting to be sent, and today's total, across restarts."
+"process:wakatime-cli" = "Runs WakaTime's own program, which sends the heartbeats with the API key in ~/.wakatime.cfg, keeps them while you are offline, and reads today's total. No other program is run."
+
+[contributes.settings]
+title = "WakaTime"
+schema = "settings.schema.json"
+
+[[contributes.commands]]
+id = "set-api-key"
+title = "WakaTime: Set API Key"
+category = "WakaTime"
+
+[[contributes.commands]]
+id = "open-dashboard"
+title = "WakaTime: Open Dashboard"
+category = "WakaTime"
+
+[[contributes.commands]]
+id = "refresh-today"
+title = "WakaTime: Refresh Today's Time"
+category = "WakaTime"
+
+[[contributes.commands]]
+id = "show-log"
+title = "WakaTime: Show Log"
+category = "WakaTime"
+
+[[contributes.commands]]
+id = "toggle"
+title = "WakaTime: Pause / Resume Tracking"
+category = "WakaTime"
+
+[[contributes.commands]]
+id = "open-permissions"
+title = "WakaTime: Open Plugin Permissions"
+category = "WakaTime"

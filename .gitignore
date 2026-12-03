@@ -1,0 +1,5 @@
+/target
+/dist
+*.oiplugin
+# Publisher signing keys never belong in the repository.
+*.key

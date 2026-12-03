@@ -1,0 +1,19 @@
+{
+  "properties": {
+    "statusBar": {
+      "type": "boolean",
+      "title": "Show today's coding time in the status bar",
+      "default": true
+    },
+    "dashboardUrl": {
+      "type": "string",
+      "title": "Dashboard URL (change it for Wakapi or another self-hosted server)",
+      "default": "https://wakatime.com/dashboard"
+    },
+    "verbose": {
+      "type": "boolean",
+      "title": "Verbose wakatime-cli log (~/.wakatime/wakatime.log)",
+      "default": false
+    }
+  }
+}

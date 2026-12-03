@@ -1,0 +1,102 @@
+# WakaTime for OpenIDEA
+
+Tracks your coding time in [OpenIDEA](https://github.com/l0ng-ai/openidea) with [WakaTime](https://wakatime.com), the way WakaTime's plugins for other editors do. It also shows today's coding time in the status bar.
+
+The plugin sends heartbeats through **wakatime-cli**, WakaTime's own command-line program. That means it shares your `~/.wakatime.cfg` (API key, a Wakapi or self-hosted `api_url`, excludes, `hide_file_names`) and wakatime-cli's offline queue with every other editor where you use WakaTime.
+
+## What it sends, and when
+
+A heartbeat is sent:
+
+- when you open or focus a file, or move the caret in it (typing moves it too), if the file changed since the last heartbeat or two minutes have passed;
+- every time you save a file.
+
+These are WakaTime's rules for every editor plugin. wakatime-cli adds the project, language and git branch itself, and applies the `exclude` and `hide_file_names` settings in `~/.wakatime.cfg`.
+
+## Requirements
+
+- OpenIDEA with plugin API 1.19 or later (OpenIDEA 0.1.56 or later).
+- **wakatime-cli.** If you already use WakaTime in another editor, you probably have it: on Windows at `%USERPROFILE%\.wakatime\wakatime-cli-windows-amd64.exe`, on macOS and Linux at `~/.wakatime/wakatime-cli-<os>-<arch>`. Otherwise download it from [wakatime-cli releases](https://github.com/wakatime/wakatime-cli/releases), or install it with a package manager (`brew install wakatime-cli`, `scoop install wakatime-cli`).
+- A WakaTime API key, from <https://wakatime.com/api-key>.
+
+## Set up
+
+1. Install the plugin. In **Settings › Plugins**, select **WakaTime**, click **Review Permissions…**, and allow it.
+2. **Point it at wakatime-cli.** The permission `process:wakatime-cli` looks for a program named `wakatime-cli` on your `PATH`. If yours has another name or is elsewhere (the usual case on Windows), choose the file in the plugin's permissions in **Settings › Plugins**.
+3. Run **WakaTime: Set API Key** from Find Action (`Ctrl+Shift+A` / `⌘⇧A`). This writes the key to `~/.wakatime.cfg`. Skip this step if the file already has one.
+4. Open a file in a **trusted** project and start typing. Within a few minutes, the status bar shows today's time and your [dashboard](https://wakatime.com/dashboard) lists the editor `openidea`.
+
+### When wakatime-cli updates itself
+
+OpenIDEA pins the exact file you approved, and refuses it if it changes. WakaTime's plugins for other editors update `~/.wakatime/wakatime-cli-*` from time to time. After an update, the status bar reads **WakaTime: needs permission** and a notification offers **Open Plugin Permissions**: approve the file again there. Heartbeats wait meanwhile and are sent once you do.
+
+To avoid this, approve a copy that only you update, for example `~/.wakatime/openidea/wakatime-cli.exe`.
+
+## Why it asks for each permission
+
+| Permission | Why |
+| --- | --- |
+| `events` | Notices when you open, focus, edit (the caret moves) and save files: the activity WakaTime counts. |
+| `project.read` | Finds which open project a file belongs to, so WakaTime files the time under that project (`--project-folder`). |
+| `storage` | Remembers the last heartbeat, heartbeats still waiting to be sent, and today's total, across restarts. |
+| `process:wakatime-cli` (high risk) | Runs WakaTime's own program, which sends the heartbeats with the API key in `~/.wakatime.cfg`, keeps them while you are offline, and reads today's total. It runs only `wakatime-cli`, with these arguments: `--entity`, `--time`, `--plugin`, `--write`, `--lineno`, `--cursorpos`, `--project-folder`, `--extra-heartbeats`, `--verbose` (heartbeats); `--today --today-hide-categories true` (today's total); `--config-write api_key=…` (only from **Set API Key**). |
+
+The plugin itself has no network access: only wakatime-cli talks to WakaTime. It never logs your API key.
+
+OpenIDEA runs programs only in **trusted** projects. In a project opened in Restricted Mode, nothing is sent and the status bar reads **WakaTime: project not trusted**.
+
+## Status bar
+
+Click the item for **Open Dashboard**, **Refresh Today's Time**, **Set API Key**, **Show Log** and **Pause / Resume Tracking**.
+
+| It reads | Meaning |
+| --- | --- |
+| `WakaTime: 3 hrs 12 mins` | Today's coding time on WakaTime. |
+| `WakaTime: paused` | Tracking is paused; nothing is sent. |
+| `WakaTime: needs permission` | OpenIDEA did not start wakatime-cli: not allowed, not found, or the file changed. |
+| `WakaTime: project not trusted` | The project is in Restricted Mode. |
+| `WakaTime: invalid API key` | No key in `~/.wakatime.cfg`, or WakaTime refused it. |
+| `WakaTime: offline, queued` | WakaTime could not be reached; wakatime-cli keeps the heartbeats and sends them later. |
+| `WakaTime: error` | wakatime-cli failed; **Show Log** says why. |
+
+## Settings
+
+In **Settings › Plugins › WakaTime**:
+
+- **Show today's coding time in the status bar** (on by default).
+- **Dashboard URL**: what **Open Dashboard** opens. Change it for Wakapi or another server, and set `api_url` in `~/.wakatime.cfg` to match.
+- **Verbose wakatime-cli log**: adds `--verbose`, so `~/.wakatime/wakatime.log` records each heartbeat.
+
+## Wakapi and self-hosted servers
+
+wakatime-cli sends to the `api_url` in `~/.wakatime.cfg`:
+
+```ini
+[settings]
+api_url = https://wakapi.example.com/api
+api_key = <your key>
+```
+
+## Development
+
+The plugin is a Rust crate built to a WebAssembly component (`wasm32-wasip2`) against the OpenIDEA plugin SDK, pinned to the tag of the OpenIDEA release it targets.
+
+```sh
+# The plugin tool, at the same tag as the SDK in Cargo.toml
+cargo install --locked --git https://github.com/l0ng-ai/openidea --tag v0.1.56 ide-host --bin openidea-plugin
+
+cargo test               # heartbeat rules, arguments, status bar; runs against the SDK's mock host
+openidea-plugin build    # builds dist/plugin.wasm and checks the package as installing would
+openidea-plugin link     # loads this folder into OpenIDEA; after each build, use Reload from disk
+```
+
+Code layout:
+
+- `src/heartbeat.rs` decides which events become heartbeats and builds wakatime-cli's arguments. It has no host calls.
+- `src/cli.rs` starts wakatime-cli without waiting and reads its exit codes.
+- `src/status.rs` holds the status bar text and menu.
+- `src/lib.rs` is the plugin itself.
+
+## License
+
+Apache-2.0
