@@ -23,14 +23,14 @@ These are WakaTime's rules for every editor plugin. wakatime-cli adds the projec
 
 ## Set up
 
-1. Install the plugin. In **Settings › Plugins**, select **WakaTime**, click **Review Permissions…**, and allow it.
-2. **Point it at wakatime-cli.** The permission `process:wakatime-cli` looks for a program named `wakatime-cli` on your `PATH`. If yours has another name or is elsewhere (the usual case on Windows), choose the file in the plugin's permissions in **Settings › Plugins**.
+1. Install the plugin: in **Settings › Plugins › Marketplace**, search for **WakaTime**. Or download the `.oiplugin` file from this repository's [releases](https://github.com/whoisnaisu/openidea-wakatime/releases) and use **Install Plugin from Package File…** in the gear menu of **Settings › Plugins**. When OpenIDEA asks, review the permissions and allow them.
+2. **Point it at wakatime-cli.** The permission `process:wakatime-cli` looks for a program named `wakatime-cli` on your `PATH`. If yours has another name or is elsewhere (the usual case on Windows), open **Settings › Plugins**, the **Installed** tab, and select **WakaTime**. Under **Permissions**, on the `process:wakatime-cli` row, click **Choose executable…**, pick the file, then click **Allow** in **Approve plugin executable**. The file's path then shows on that row.
 3. Run **WakaTime: Set API Key** from Find Action (`Ctrl+Shift+A` / `⌘⇧A`). This writes the key to the config file. Skip this step if the file already has one.
 4. Open a file in a **trusted** project and start typing. Within a few minutes, the status bar shows today's time and your [dashboard](https://wakatime.com/dashboard) lists the editor `openidea`.
 
 ### When wakatime-cli updates itself
 
-OpenIDEA pins the exact file you approved, and refuses it if it changes. WakaTime's plugins for other editors update `~/.wakatime/wakatime-cli-*` from time to time. After an update, the status bar reads **WakaTime: needs permission** and a notification offers **Open Plugin Permissions**: approve the file again there. Heartbeats wait meanwhile and are sent once you do.
+OpenIDEA pins the exact file you approved, and refuses it if it changes. WakaTime's plugins for other editors update `~/.wakatime/wakatime-cli-*` from time to time. After an update, the status bar reads **WakaTime: needs permission** and a notification offers **Open Plugin Permissions**: there, click **Choose executable…** on the `process:wakatime-cli` row and pick the same file again, which approves its new version. Heartbeats wait meanwhile and are sent once you do.
 
 To avoid this, approve a copy that only you update, for example `~/.wakatime/openidea/wakatime-cli.exe`.
 
