@@ -3,7 +3,8 @@
 //! and shows today's coding time in the status bar.
 //!
 //! wakatime-cli reads the API key (and a Wakapi or self-hosted `api_url`) from
-//! `~/.wakatime.cfg`, keeps heartbeats while offline, and detects the project,
+//! its config file (`~/.wakatime.cfg`, or `~/.config/wakatime/wakatime.cfg`,
+//! where newer versions create it), keeps heartbeats while offline, and detects the project,
 //! language and branch itself. This plugin decides which events become
 //! heartbeats and starts the CLI without waiting for it.
 
@@ -270,7 +271,7 @@ impl WakaTime {
         }
         self.status = Status::Today(stored(TODAY_TEXT));
         self.refresh_today(true, root);
-        Ok(Some("WakaTime API key saved in ~/.wakatime.cfg.".into()))
+        Ok(Some("WakaTime API key saved in wakatime-cli's config file.".into()))
     }
 }
 
@@ -637,7 +638,7 @@ mod tests {
         let mut p = plugin(&host, &fake);
         host.answer_next_prompt(Some(&["  waka_AAAAAAAA  "]));
         let message = p.run_command("set-api-key", &host.invocation(), None).unwrap();
-        assert_eq!(message.as_deref(), Some("WakaTime API key saved in ~/.wakatime.cfg."));
+        assert_eq!(message.as_deref(), Some("WakaTime API key saved in wakatime-cli's config file."));
         assert_eq!(fake.started()[0].args, ["--config-write", "api_key=waka_AAAAAAAA"]);
         assert_eq!(status_text(&host), "WakaTime: 3 mins");
         assert!(!host.output().get(OUTPUT).is_some_and(|log| log.contains("waka_")), "the key is never logged");
