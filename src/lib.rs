@@ -178,7 +178,10 @@ impl WakaTime {
             let _ = host::notify_with_actions(
                 NotificationLevel::Warning,
                 "WakaTime can't run wakatime-cli",
-                "OpenIDEA did not start wakatime-cli, so your coding time is not being sent. Allow it, or choose the wakatime-cli file, in the plugin's permissions. Heartbeats wait until then.",
+                &format!(
+                    "OpenIDEA did not start wakatime-cli, so your coding time is not being sent. {}",
+                    status::NEEDS_CLI_FIX
+                ),
                 &[NotificationAction::new("Open Plugin Permissions", "open-permissions")],
             );
         }

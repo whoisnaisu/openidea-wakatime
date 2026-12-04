@@ -6,6 +6,9 @@ use openidea_plugin::{Error, StatusItem, StatusMenuEntry};
 
 pub const ITEM: &str = "wakatime";
 
+/// What to do when OpenIDEA won't start wakatime-cli: the tooltip and the notification say it.
+pub const NEEDS_CLI_FIX: &str = "If wakatime-cli isn't installed, install it (Windows, in PowerShell: irm https://raw.githubusercontent.com/whoisnaisu/openidea-wakatime/main/install-windows.ps1 | iex; macOS and Linux: brew install wakatime-cli) and restart OpenIDEA. Then in Settings › Plugins › WakaTime › Permissions, clear process:wakatime-cli and allow it again, or choose the wakatime-cli file. Heartbeats wait until then.";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
     /// Today's total as wakatime-cli prints it; `None` before the first answer.
@@ -43,7 +46,7 @@ impl Status {
             Self::Today(_) => "Coding time today on WakaTime. Click for options.".to_owned(),
             Self::Paused => "Tracking is paused: nothing is sent until you resume it.".to_owned(),
             Self::NeedsPermission(why) => format!(
-                "OpenIDEA did not start wakatime-cli ({why}).\nAllow it, or choose the wakatime-cli file, in Settings › Plugins › WakaTime. Heartbeats wait until then."
+                "OpenIDEA did not start wakatime-cli ({why}).\n{NEEDS_CLI_FIX}"
             ),
             Self::NotTrusted => {
                 "OpenIDEA runs programs only in trusted projects, so time in this project is not sent.".to_owned()
