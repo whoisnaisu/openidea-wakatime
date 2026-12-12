@@ -13,8 +13,12 @@ pub const PROGRAM: &str = "wakatime-cli";
 pub const EXIT_OK: i32 = 0;
 /// The API returned an error or could not be reached; the CLI queued the heartbeats.
 pub const EXIT_API: i32 = 102;
+/// The config file could not be parsed.
+pub const EXIT_CONFIG_PARSE: i32 = 103;
 /// The API key is missing or WakaTime refused it.
 pub const EXIT_AUTH: i32 = 104;
+/// `--config-read` failed; also when the key has no value.
+pub const EXIT_CONFIG_READ: i32 = 110;
 /// Rate limited; the CLI queued the heartbeats and sends them later.
 pub const EXIT_BACKOFF: i32 = 112;
 

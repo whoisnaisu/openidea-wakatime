@@ -103,8 +103,9 @@ pub fn plugin_text(api_version: &str, plugin_version: &str) -> String {
 }
 
 /// The wakatime-cli arguments that send `hb`. `extra`: more heartbeats follow
-/// on stdin as JSON ([`encode_heartbeats`]).
-pub fn cli_args(hb: &Heartbeat, plugin: &str, project_folder: Option<&str>, extra: bool, verbose: bool) -> Vec<String> {
+/// on stdin as JSON ([`encode_heartbeats`]). Detail in wakatime-cli's log
+/// comes from `debug = true` in its config file, not from an argument.
+pub fn cli_args(hb: &Heartbeat, plugin: &str, project_folder: Option<&str>, extra: bool) -> Vec<String> {
     let mut args = vec![
         "--entity".to_owned(),
         hb.entity.clone(),
@@ -127,9 +128,6 @@ pub fn cli_args(hb: &Heartbeat, plugin: &str, project_folder: Option<&str>, extr
     }
     if extra {
         args.push("--extra-heartbeats".to_owned());
-    }
-    if verbose {
-        args.push("--verbose".to_owned());
     }
     args
 }
@@ -323,7 +321,7 @@ mod tests {
     #[test]
     fn cli_arguments() {
         let hb = Heartbeat { entity: A.into(), time: 1700000000.25, is_write: true, lineno: Some(3), cursorpos: Some(7) };
-        let args = cli_args(&hb, "openidea/1.19 openidea-wakatime/0.1.0", Some("/project"), true, true);
+        let args = cli_args(&hb, "openidea/1.19 openidea-wakatime/0.1.0", Some("/project"), true);
         assert_eq!(
             args,
             [
@@ -341,11 +339,10 @@ mod tests {
                 "--project-folder",
                 "/project",
                 "--extra-heartbeats",
-                "--verbose",
             ]
         );
         let plain = Heartbeat { is_write: false, lineno: None, cursorpos: None, ..hb };
-        let args = cli_args(&plain, "p", None, false, false);
+        let args = cli_args(&plain, "p", None, false);
         assert_eq!(args, ["--entity", A, "--time", "1700000000.250", "--plugin", "p"]);
     }
 

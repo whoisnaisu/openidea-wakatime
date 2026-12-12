@@ -57,7 +57,7 @@ The copies from the Windows setup and from brew change only when you update them
 | `events` | Notices when you open, focus, edit (the caret moves) and save files: the activity WakaTime counts. |
 | `project.read` | Finds which open project a file belongs to, so WakaTime files the time under that project (`--project-folder`). |
 | `storage` | Remembers the last heartbeat, heartbeats still waiting to be sent, and today's total, across restarts. |
-| `process:wakatime-cli` (high risk) | Runs WakaTime's own program, which sends the heartbeats with the API key in the config file, keeps them while you are offline, and reads today's total. It runs only `wakatime-cli`, with these arguments: `--entity`, `--time`, `--plugin`, `--write`, `--lineno`, `--cursorpos`, `--project-folder`, `--extra-heartbeats`, `--verbose` (heartbeats); `--today --today-hide-categories true` (today's total); `--config-write api_key=…` (only from **Set API Key**). |
+| `process:wakatime-cli` (high risk) | Runs WakaTime's own program, which sends the heartbeats with the API key in the config file, keeps them while you are offline, and reads today's total. It runs only `wakatime-cli`, with these arguments: `--entity`, `--time`, `--plugin`, `--write`, `--lineno`, `--cursorpos`, `--project-folder`, `--extra-heartbeats` (heartbeats); `--today --today-hide-categories true` (today's total); `--config-read debug` (the debug switch, at most every 10 minutes); `--config-write api_key=…` (only from **Set API Key**) and `--config-write debug=…` (only from **Debug**). |
 
 The plugin itself has no network access: only wakatime-cli talks to WakaTime. It never logs your API key.
 
@@ -74,6 +74,7 @@ Click the item for **Open Dashboard**, **Refresh Today's Time**, **Set API Key**
 | `WakaTime: needs permission` | OpenIDEA did not start wakatime-cli: not allowed, not found, or the file changed. |
 | `WakaTime: project not trusted` | The project is in Restricted Mode. |
 | `WakaTime: invalid API key` | No key in the config file, or WakaTime refused it. |
+| `WakaTime: config file error` | wakatime-cli could not read its config file; the tooltip says why. |
 | `WakaTime: offline, queued` | WakaTime could not be reached; wakatime-cli keeps the heartbeats and sends them later. |
 | `WakaTime: error` | wakatime-cli failed; **Show Log** says why. |
 
@@ -83,7 +84,34 @@ In **Settings › Plugins › WakaTime**:
 
 - **Show today's coding time in the status bar** (on by default).
 - **Dashboard URL**: what **Open Dashboard** opens. Change it for Wakapi or another server, and set `api_url` in the config file to match.
-- **Verbose wakatime-cli log**: adds `--verbose`, so `~/.wakatime/wakatime.log` records each heartbeat.
+
+For detailed logs, use **WakaTime: Debug** (see [Troubleshooting](#troubleshooting)).
+
+## Troubleshooting
+
+1. **Turn on debug logging.** Run **WakaTime: Debug** from Find Action and choose **On**. This sets `debug = true` in the config file, the same switch WakaTime's plugins for other editors use, so wakatime-cli logs more as well. Turn it off when you are done.
+2. **Read the logs.**
+   - **wakatime-cli's log**, `~/.wakatime/wakatime.log`: what wakatime-cli did with each heartbeat, and what WakaTime answered.
+   - **WakaTime: Show Log**: this plugin's messages since OpenIDEA started.
+   - **OpenIDEA's log** keeps this plugin's warnings and errors (with debug on, every run of wakatime-cli) after a restart, for 7 days. If OpenIDEA stopped the plugin, it also says why. Search it for `whoisnaisu.wakatime`:
+     - Windows: `%LOCALAPPDATA%\ai.l0ng.openidea\logs\openidea.<date>.log`
+     - macOS: `~/Library/Logs/ai.l0ng.openidea/openidea.<date>.log`
+     - Linux: `~/.local/share/ai.l0ng.openidea/logs/openidea.<date>.log`
+
+     If you moved OpenIDEA's data folder in its settings, or set `OPENIDEA_LOG_DIR`, the log is there instead.
+3. WakaTime's [plugin status page](https://wakatime.com/plugins/status) shows when WakaTime last heard from `openidea`.
+
+### OpenIDEA stopped the plugin
+
+OpenIDEA restarts a plugin that crashed. After three crashes in a row it stops it until you start it again: the notification reads **Plugin "WakaTime" was disabled**, and **Settings › Plugins** shows WakaTime as **Failed**. Select it there and click **Restart**. If it stops again, OpenIDEA's log says why.
+
+### `won't send heartbeat due to backoff`
+
+If `~/.wakatime/wakatime.log` says this, delete `~/.wakatime/wakatime-internal.cfg`. wakatime-cli then asks WakaTime again and logs the real error.
+
+### Reporting a problem
+
+Open an [issue](https://github.com/whoisnaisu/openidea-wakatime/issues) with your OS, your OpenIDEA version, the plugin's version and the lines from the logs above. The logs name your files and projects: remove what you don't want to share.
 
 ## Wakapi and self-hosted servers
 
@@ -117,6 +145,7 @@ Code layout:
 - `src/heartbeat.rs` decides which events become heartbeats and builds wakatime-cli's arguments. It has no host calls.
 - `src/cli.rs` starts wakatime-cli without waiting and reads its exit codes.
 - `src/status.rs` holds the status bar text and menu.
+- `src/log.rs` writes the plugin's log: the Output tab, and OpenIDEA's log file through stderr, within OpenIDEA's limit.
 - `src/lib.rs` is the plugin itself.
 
 ## License

@@ -9,11 +9,6 @@
       "type": "string",
       "title": "Dashboard URL (change it for Wakapi or another self-hosted server)",
       "default": "https://wakatime.com/dashboard"
-    },
-    "verbose": {
-      "type": "boolean",
-      "title": "Verbose wakatime-cli log (~/.wakatime/wakatime.log)",
-      "default": false
     }
   }
 }

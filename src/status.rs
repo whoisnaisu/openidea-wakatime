@@ -9,6 +9,9 @@ pub const ITEM: &str = "wakatime";
 /// What to do when OpenIDEA won't start wakatime-cli: the tooltip and the notification say it.
 pub const NEEDS_CLI_FIX: &str = "If wakatime-cli isn't installed, install it (Windows, in PowerShell: irm https://raw.githubusercontent.com/whoisnaisu/openidea-wakatime/main/install-windows.ps1 | iex; macOS and Linux: brew install wakatime-cli) and restart OpenIDEA. Then in Settings › Plugins › WakaTime › Permissions, clear process:wakatime-cli and allow it again, or choose the wakatime-cli file. Heartbeats wait until then.";
 
+/// Where a problem's details are, as WakaTime's plugins for other editors say it.
+const LOGS: &str = "Details: ~/.wakatime/wakatime.log and WakaTime: Show Log. For more, turn on WakaTime: Debug.";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
     /// Today's total as wakatime-cli prints it; `None` before the first answer.
@@ -21,6 +24,8 @@ pub enum Status {
     NotTrusted,
     /// No API key, or WakaTime refused it.
     InvalidKey,
+    /// wakatime-cli could not read its config file; holds its message.
+    ConfigError(String),
     /// WakaTime could not be reached; wakatime-cli queued the heartbeats.
     Offline,
     /// wakatime-cli failed; holds its message.
@@ -36,6 +41,7 @@ impl Status {
             Self::NeedsPermission(_) => "WakaTime: needs permission".to_owned(),
             Self::NotTrusted => "WakaTime: project not trusted".to_owned(),
             Self::InvalidKey => "WakaTime: invalid API key".to_owned(),
+            Self::ConfigError(_) => "WakaTime: config file error".to_owned(),
             Self::Offline => "WakaTime: offline, queued".to_owned(),
             Self::Failed(_) => "WakaTime: error".to_owned(),
         }
@@ -52,10 +58,13 @@ impl Status {
                 "OpenIDEA runs programs only in trusted projects, so time in this project is not sent.".to_owned()
             }
             Self::InvalidKey => "WakaTime has no API key or refused it. Use Set API Key.".to_owned(),
-            Self::Offline => {
-                "WakaTime could not be reached. wakatime-cli keeps the heartbeats and sends them later.".to_owned()
-            }
-            Self::Failed(why) => format!("wakatime-cli failed: {why}\nSee WakaTime: Show Log."),
+            Self::ConfigError(why) => format!(
+                "wakatime-cli could not read its config file ({why}).\nFix ~/.wakatime.cfg, or ~/.config/wakatime/wakatime.cfg if that is yours. {LOGS}"
+            ),
+            Self::Offline => format!(
+                "WakaTime could not be reached. wakatime-cli keeps the heartbeats and sends them later.\n{LOGS}"
+            ),
+            Self::Failed(why) => format!("wakatime-cli failed: {why}\n{LOGS}"),
         }
     }
 }
@@ -123,7 +132,7 @@ mod tests {
     #[test]
     fn every_menu_command_is_declared() {
         let declared = declared_commands();
-        assert_eq!(declared.len(), 6);
+        assert_eq!(declared.len(), 7);
         let status = Status::NeedsPermission("x".into());
         for entry in menu(&status, false).into_iter().chain(menu(&Status::Today(None), true)) {
             if let StatusMenuEntry::Action { command, .. } = entry {
@@ -171,5 +180,9 @@ mod tests {
         assert_eq!(Status::Today(Some("3 hrs 12 mins".into())).text(), "WakaTime: 3 hrs 12 mins");
         assert_eq!(Status::Today(None).text(), "WakaTime");
         assert_eq!(Status::Offline.text(), "WakaTime: offline, queued");
+        assert_eq!(Status::ConfigError("x".into()).text(), "WakaTime: config file error");
+        for status in [Status::Offline, Status::Failed("x".into()), Status::ConfigError("x".into())] {
+            assert!(status.tooltip().contains("~/.wakatime/wakatime.log"), "{status:?}");
+        }
     }
 }

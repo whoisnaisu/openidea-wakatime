@@ -7,19 +7,27 @@
 //! where newer versions create it), keeps heartbeats while offline, and detects the project,
 //! language and branch itself. This plugin decides which events become
 //! heartbeats and starts the CLI without waiting for it.
+//!
+//! Debug logging is the switch every WakaTime plugin shares, `debug = true` in
+//! the config file: wakatime-cli then logs more to `~/.wakatime/wakatime.log`,
+//! and this plugin logs each run (see [`log`]).
 
 pub mod cli;
 pub mod heartbeat;
+pub mod log;
 pub mod status;
 
 use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::io::Write;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use cli::{Finished, HostRunner, JobId, Runner};
 use heartbeat::Heartbeat;
+use log::{Level, Log};
 use openidea_plugin::host::{self, storage};
 use openidea_plugin::{
-    Context, Error, Event, EventKind, Invocation, NotificationAction, NotificationLevel, Plugin, register_plugin,
+    Context, Error, Event, EventKind, Invocation, NotificationAction, NotificationLevel, PickItem, Plugin,
+    register_plugin,
 };
 use status::Status;
 
@@ -30,29 +38,58 @@ const TODAY_TEXT: &str = "today-text";
 const TODAY_AT: &str = "today-at";
 const PAUSED: &str = "paused";
 const NOTIFIED_AT: &str = "notified-at";
+/// The config file's `debug` switch as last read or written: "true" or "false".
+const DEBUG: &str = "debug";
+const DEBUG_AT: &str = "debug-at";
 
-const OUTPUT: &str = "WakaTime";
 const DEFAULT_DASHBOARD: &str = "https://wakatime.com/dashboard";
 /// Today's total is asked for at most this often (seconds)…
 const TODAY_EVERY: f64 = 300.0;
 /// …or this soon after heartbeats were sent.
 const TODAY_AFTER_SEND: f64 = 60.0;
+/// The config file's `debug` switch is read at most this often (seconds): it
+/// can be set by hand, or from another editor.
+const DEBUG_EVERY: f64 = 600.0;
 /// The "can't run wakatime-cli" notification repeats at most this often (seconds).
 const NOTIFY_EVERY: f64 = 6.0 * 3600.0;
-/// Heartbeat runs at a time; the host allows 8 programs, so some stay free.
+/// Heartbeat runs at a time. The host allows 8 programs: these, today's total,
+/// the debug read and a settings write make 8.
 const HEARTBEAT_RUNS: usize = 5;
+/// Most time one call into the plugin spends waiting for wakatime-cli (ms).
+/// OpenIDEA stops a call after 5 s and counts it as a crash, and starting a
+/// program takes time too; a slower answer is read on a later call.
+const WAIT_BUDGET_MS: u32 = 2500;
 /// How long a call waits for a quick answer, such as today's total (ms).
 const QUICK_WAIT_MS: u32 = 1500;
-/// How long a command waits for the API key to be saved (ms).
-const CONFIG_WAIT_MS: u32 = 3000;
+/// How long a command waits for a setting to be saved (ms).
+const CONFIG_WAIT_MS: u32 = WAIT_BUDGET_MS;
 /// How long `deactivate` waits for each heartbeat run still going (ms).
 const DEACTIVATE_WAIT_MS: u32 = 400;
+
+const DEBUG_ON: &str = "WakaTime debug logging is on: wakatime-cli logs more to ~/.wakatime/wakatime.log, and this plugin logs each run to WakaTime: Show Log and OpenIDEA's log. Turn it off when you are done.";
+const DEBUG_OFF: &str = "WakaTime debug logging is off.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Job {
     Heartbeats,
     Today,
-    ConfigWrite,
+    /// Saves the API key.
+    KeyWrite,
+    /// Reads the config file's `debug` switch.
+    DebugRead,
+    /// Saves the config file's `debug` switch.
+    DebugWrite(bool),
+}
+
+impl Job {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Heartbeats => "heartbeats",
+            Self::Today => "today's total",
+            Self::KeyWrite => "API key",
+            Self::DebugRead | Self::DebugWrite(_) => "debug switch",
+        }
+    }
 }
 
 pub struct WakaTime {
@@ -64,11 +101,14 @@ pub struct WakaTime {
     status: Status,
     /// Heartbeats were sent since today's total was last asked for.
     sent_since_today: bool,
+    log: Log,
+    /// What is left of this call's [`WAIT_BUDGET_MS`].
+    wait_left: u32,
 }
 
 impl Default for WakaTime {
     fn default() -> Self {
-        Self::with_runner(Box::new(HostRunner::default()))
+        Self::new(Box::new(HostRunner::default()), Box::new(std::io::stderr()))
     }
 }
 
@@ -100,19 +140,50 @@ fn some_root(ctx: &Invocation) -> Option<String> {
         .or_else(|| host::projects().ok()?.first()?.root().ok())
 }
 
+/// wakatime-cli's arguments as the log shows them, with the API key hidden.
+fn shown_args(args: &[String]) -> String {
+    args.iter()
+        .map(|a| {
+            if a.starts_with("api_key=") {
+                "api_key=<hidden>".to_owned()
+            } else if a.is_empty() || a.contains(char::is_whitespace) {
+                format!("\"{a}\"")
+            } else {
+                a.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 impl WakaTime {
-    pub fn with_runner(runner: Box<dyn Runner>) -> Self {
+    /// `stderr`: where the lines for OpenIDEA's log go (see [`log`]).
+    pub fn new(runner: Box<dyn Runner>, stderr: Box<dyn Write>) -> Self {
         Self {
             runner,
             jobs: HashMap::new(),
             plugin: heartbeat::plugin_text("1", "0.0.0"),
             status: Status::Today(None),
             sent_since_today: false,
+            log: Log::new(stderr),
+            wait_left: WAIT_BUDGET_MS,
         }
     }
 
-    fn log(&self, line: &str) {
-        let _ = host::output_append(OUTPUT, &format!("{line}\n"));
+    fn debug(&mut self, message: &str) {
+        self.log.write(Level::Debug, message);
+    }
+
+    fn info(&mut self, message: &str) {
+        self.log.write(Level::Info, message);
+    }
+
+    fn warn(&mut self, message: &str) {
+        self.log.write(Level::Warn, message);
+    }
+
+    fn error(&mut self, message: &str) {
+        self.log.write(Level::Error, message);
     }
 
     fn show(&self) {
@@ -122,6 +193,36 @@ impl WakaTime {
         status::show(&shown, paused, visible);
     }
 
+    /// A call from OpenIDEA begins: its waiting budget is whole again.
+    fn begin_call(&mut self) {
+        self.wait_left = WAIT_BUDGET_MS;
+    }
+
+    /// Starts wakatime-cli for `job`. With debug on, the log names the run.
+    fn run(&mut self, job: Job, args: &[String], stdin: Option<&str>, root: Option<&str>) -> Result<JobId, Error> {
+        if self.log.debug {
+            self.debug(&format!("running wakatime-cli {}", shown_args(args)));
+        }
+        let id = self.runner.start(args, stdin, root)?;
+        self.jobs.insert(id, job);
+        Ok(id)
+    }
+
+    /// Waits up to `ms` for run `id`, within what is left of this call's
+    /// waiting budget. The caller takes in a run that ended.
+    fn wait(&mut self, id: JobId, ms: u32) -> Option<Finished> {
+        let ms = ms.min(self.wait_left);
+        let started = Instant::now();
+        let finished = self.runner.wait_for(id, ms);
+        let spent = match finished {
+            // It waited the whole time.
+            None => ms,
+            Some(_) => u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX).min(ms),
+        };
+        self.wait_left -= spent;
+        finished
+    }
+
     /// Takes in the runs that ended.
     fn collect(&mut self) {
         for finished in self.runner.reap() {
@@ -129,13 +230,41 @@ impl WakaTime {
         }
     }
 
-    /// What an ended run means for the status bar.
+    /// What an ended run means: for the status bar, the log and the debug switch.
     fn finished(&mut self, f: Finished) {
         let job = self.jobs.remove(&f.id);
-        let why = || first_line(&f.stderr).or_else(|| first_line(&f.stdout)).unwrap_or_else(|| format!("exit code {}", f.status));
+        let printed = if job == Some(Job::KeyWrite) {
+            // Never the key: only what wakatime-cli printed on stderr.
+            first_line(&f.stderr)
+        } else {
+            first_line(&f.stderr).or_else(|| first_line(&f.stdout))
+        };
+        let why = printed.unwrap_or_else(|| format!("exit code {}", f.status));
+        if let Some(job) = job
+            && self.log.debug
+        {
+            let mut line = format!("wakatime-cli ({}) ended with exit code {}", job.name(), f.status);
+            let stdout = if job == Job::KeyWrite { None } else { first_line(&f.stdout) };
+            for (name, text) in [("stdout", stdout), ("stderr", first_line(&f.stderr))] {
+                if let Some(text) = text {
+                    line.push_str(&format!("; {name}: {text}"));
+                }
+            }
+            self.debug(&line);
+        }
         match (job, f.status) {
             // Not started by this instance: nothing to say about it.
             (None, _) => {}
+            // A key with no value ends with EXIT_CONFIG_READ, and reads as off.
+            (Some(Job::DebugRead), cli::EXIT_OK | cli::EXIT_CONFIG_READ) => self.set_debug(f.stdout.trim() == "true"),
+            // Otherwise the switch stays as it was; heartbeats report the problem.
+            (Some(Job::DebugRead), _) => {}
+            (Some(Job::DebugWrite(on)), cli::EXIT_OK) => self.set_debug(on),
+            (Some(Job::DebugWrite(_)), _) => {
+                self.error(&format!("wakatime-cli could not save the debug switch: {why}"))
+            }
+            (Some(Job::KeyWrite), cli::EXIT_OK) => self.status = Status::Today(stored(TODAY_TEXT)),
+            (Some(Job::KeyWrite), _) => self.error(&format!("wakatime-cli could not save the API key: {why}")),
             (Some(Job::Today), cli::EXIT_OK) => {
                 let total = heartbeat::today_text(&f.stdout);
                 let _ = storage::set(TODAY_TEXT, &total);
@@ -147,30 +276,48 @@ impl WakaTime {
                     self.status = Status::Today(stored(TODAY_TEXT));
                 }
             }
-            // The command that started it reads the answer itself.
-            (Some(Job::ConfigWrite), _) => {}
             (_, cli::EXIT_AUTH) => {
-                self.log(&format!("wakatime-cli: no API key, or WakaTime refused it ({})", why()));
+                self.error(&format!("wakatime-cli: no API key, or WakaTime refused it ({why})"));
                 self.status = Status::InvalidKey;
             }
+            (_, cli::EXIT_CONFIG_PARSE) => {
+                self.error(&format!("wakatime-cli could not read its config file: {why}"));
+                self.status = Status::ConfigError(why);
+            }
             (Some(Job::Heartbeats), cli::EXIT_API | cli::EXIT_BACKOFF) => {
-                self.log(&format!("wakatime-cli queued heartbeats to send later ({})", why()));
+                self.warn(&format!("wakatime-cli queued heartbeats to send later ({why})"));
                 self.status = Status::Offline;
             }
             // Keep the last total while WakaTime can't be reached.
             (Some(Job::Today), cli::EXIT_API | cli::EXIT_BACKOFF) => {}
             (_, code) => {
-                let why = why();
-                self.log(&format!("wakatime-cli exited with {code}: {why}"));
+                self.error(&format!("wakatime-cli exited with {code}: {why}"));
                 self.status = Status::Failed(why);
             }
+        }
+    }
+
+    /// The config file's `debug` switch, as read or written.
+    fn set_debug(&mut self, on: bool) {
+        let _ = storage::set(DEBUG, if on { "true" } else { "false" });
+        if on == self.log.debug {
+            return;
+        }
+        // Each change reaches OpenIDEA's log: written while debug is on.
+        if on {
+            self.log.debug = true;
+            let plugin = self.plugin.clone();
+            self.info(&format!("debug logging on ({plugin})"));
+        } else {
+            self.info("debug logging off");
+            self.log.debug = false;
         }
     }
 
     /// A start that failed: the status bar says why, and a missing permission
     /// gets a notification with a button to the plugin's permissions.
     fn start_failed(&mut self, e: &Error) {
-        self.log(&format!("OpenIDEA did not start wakatime-cli: {e}"));
+        self.warn(&format!("OpenIDEA did not start wakatime-cli: {e}"));
         self.status = status::start_problem(e);
         let t = now();
         if matches!(self.status, Status::NeedsPermission(_)) && (t - stored_time(NOTIFIED_AT)).abs() >= NOTIFY_EVERY {
@@ -200,12 +347,14 @@ impl WakaTime {
         }
         let extras = &queue[..queue.len() - 1];
         let folder = host::project_of(&main.entity).and_then(|p| p.root().ok());
-        let verbose = host::setting_bool("verbose").unwrap_or(false);
-        let args = heartbeat::cli_args(&main, &self.plugin, folder.as_deref(), !extras.is_empty(), verbose);
+        let args = heartbeat::cli_args(&main, &self.plugin, folder.as_deref(), !extras.is_empty());
         let stdin = (!extras.is_empty()).then(|| heartbeat::encode_heartbeats(extras));
-        match self.runner.start(&args, stdin.as_deref(), folder.as_deref().or(fallback_root)) {
-            Ok(id) => {
-                self.jobs.insert(id, Job::Heartbeats);
+        if !extras.is_empty() {
+            let count = extras.len();
+            self.debug(&format!("{count} older heartbeats go on stdin"));
+        }
+        match self.run(Job::Heartbeats, &args, stdin.as_deref(), folder.as_deref().or(fallback_root)) {
+            Ok(_) => {
                 let _ = storage::delete(PENDING);
             }
             Err(e) => {
@@ -234,15 +383,45 @@ impl WakaTime {
         let _ = storage::set(TODAY_AT, &t.to_string());
         let args: Vec<String> =
             ["--today", "--today-hide-categories", "true", "--plugin", self.plugin.as_str()].map(str::to_owned).into();
-        match self.runner.start(&args, None, root) {
+        match self.run(Job::Today, &args, None, root) {
             Ok(id) => {
-                self.jobs.insert(id, Job::Today);
-                if let Some(f) = self.runner.wait_for(id, QUICK_WAIT_MS) {
+                if let Some(f) = self.wait(id, QUICK_WAIT_MS) {
                     self.finished(f);
                 }
             }
             Err(e) => self.start_failed(&e),
         }
+    }
+
+    /// Reads the config file's `debug` switch when it is due, without waiting.
+    fn refresh_debug(&mut self, root: Option<&str>) {
+        if self.jobs.values().any(|j| matches!(j, Job::DebugRead | Job::DebugWrite(_))) {
+            return;
+        }
+        let t = now();
+        if (t - stored_time(DEBUG_AT)).abs() < DEBUG_EVERY {
+            return;
+        }
+        let _ = storage::set(DEBUG_AT, &t.to_string());
+        let args = ["--config-read".to_owned(), "debug".to_owned()];
+        if let Err(e) = self.run(Job::DebugRead, &args, None, root) {
+            // Heartbeats report a program that can't start.
+            self.debug(&format!("could not read the debug switch: {e}"));
+        }
+    }
+
+    /// Writes `key=value` to the config file and waits for it within the
+    /// budget: `None` while it still runs (a later call takes it in).
+    fn write_config(&mut self, job: Job, pair: String, root: Option<&str>) -> Result<Option<Finished>, Error> {
+        let args = ["--config-write".to_owned(), pair];
+        let id = match self.run(job, &args, None, root) {
+            Ok(id) => id,
+            Err(e) => {
+                self.start_failed(&e);
+                return Err(e);
+            }
+        };
+        Ok(self.wait(id, CONFIG_WAIT_MS))
     }
 
     fn set_api_key(&mut self, root: Option<&str>) -> Result<Option<String>, Error> {
@@ -253,34 +432,55 @@ impl WakaTime {
         if key.is_empty() || key.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err(Error::Invalid("that is not an API key".into()));
         }
-        let args = ["--config-write".to_owned(), format!("api_key={key}")];
-        let id = match self.runner.start(&args, None, root) {
-            Ok(id) => id,
-            Err(e) => {
-                self.start_failed(&e);
-                return Err(e);
-            }
-        };
-        self.jobs.insert(id, Job::ConfigWrite);
-        let Some(f) = self.runner.wait_for(id, CONFIG_WAIT_MS) else {
+        let Some(f) = self.write_config(Job::KeyWrite, format!("api_key={key}"), root)? else {
             return Ok(Some("Saving the WakaTime API key…".into()));
         };
-        self.jobs.remove(&id);
-        if f.status != cli::EXIT_OK {
-            // Never log the key: only what wakatime-cli printed.
-            let why = first_line(&f.stderr).unwrap_or_else(|| format!("exit code {}", f.status));
-            self.log(&format!("wakatime-cli could not save the API key: {why}"));
+        // Never the key: only what wakatime-cli printed on stderr.
+        let why = first_line(&f.stderr).unwrap_or_else(|| format!("exit code {}", f.status));
+        let saved = f.status == cli::EXIT_OK;
+        self.finished(f);
+        if !saved {
             return Err(Error::Failed(format!("wakatime-cli could not save the API key: {why}")));
         }
-        self.status = Status::Today(stored(TODAY_TEXT));
         self.refresh_today(true, root);
         Ok(Some("WakaTime API key saved in wakatime-cli's config file.".into()))
+    }
+
+    /// WakaTime: Debug, as in WakaTime's plugins for other editors: turns the
+    /// config file's `debug` switch on or off.
+    fn choose_debug(&mut self, root: Option<&str>) -> Result<Option<String>, Error> {
+        let current = if self.log.debug { "on" } else { "off" };
+        let items = [
+            PickItem::new("on", "On").description("wakatime-cli and this plugin log every run"),
+            PickItem::new("off", "Off"),
+        ];
+        let Some(choice) = host::pick(&format!("WakaTime debug logging (now {current})"), &items)? else {
+            return Ok(None);
+        };
+        let on = choice == "on";
+        let Some(f) = self.write_config(Job::DebugWrite(on), format!("debug={on}"), root)? else {
+            return Ok(Some("Saving WakaTime's debug switch…".into()));
+        };
+        let why = first_line(&f.stderr)
+            .or_else(|| first_line(&f.stdout))
+            .unwrap_or_else(|| format!("exit code {}", f.status));
+        let saved = f.status == cli::EXIT_OK;
+        self.finished(f);
+        if !saved {
+            return Err(Error::Failed(format!("wakatime-cli could not save the debug switch: {why}")));
+        }
+        // Just written: no need to read it back soon.
+        let _ = storage::set(DEBUG_AT, &now().to_string());
+        let message = if on { DEBUG_ON } else { DEBUG_OFF };
+        Ok(Some(message.into()))
     }
 }
 
 impl Plugin for WakaTime {
     fn activate(&mut self, ctx: &Context) -> Result<(), Error> {
+        self.begin_call();
         self.plugin = heartbeat::plugin_text(&ctx.api_version, &ctx.plugin_version);
+        self.log.debug = stored(DEBUG).as_deref() == Some("true");
         for kind in [
             EventKind::FileOpened,
             EventKind::FileSaved,
@@ -291,19 +491,23 @@ impl Plugin for WakaTime {
             host::subscribe(kind)?;
         }
         self.status = Status::Today(stored(TODAY_TEXT));
+        let plugin = self.plugin.clone();
+        self.debug(&format!("started: {plugin}"));
         self.show();
         Ok(())
     }
 
     fn deactivate(&mut self) {
+        self.begin_call();
         // Dropping a run's handle kills it: give heartbeats a moment to go out.
         let ids: Vec<JobId> = self.jobs.iter().filter(|(_, j)| **j == Job::Heartbeats).map(|(id, _)| *id).collect();
         for id in ids {
-            let _ = self.runner.wait_for(id, DEACTIVATE_WAIT_MS);
+            let _ = self.wait(id, DEACTIVATE_WAIT_MS);
         }
     }
 
     fn run_command(&mut self, id: &str, ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
+        self.begin_call();
         self.collect();
         let root = some_root(ctx);
         let result = match id {
@@ -319,7 +523,8 @@ impl Plugin for WakaTime {
                 self.refresh_today(true, root.as_deref());
                 Ok(None)
             }
-            "show-log" => host::output_reveal(OUTPUT).map(|()| None),
+            "show-log" => host::output_reveal(log::OUTPUT).map(|()| None),
+            "debug" => self.choose_debug(root.as_deref()),
             "toggle" => {
                 if paused() {
                     storage::delete(PAUSED)?;
@@ -337,6 +542,7 @@ impl Plugin for WakaTime {
     }
 
     fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
+        self.begin_call();
         self.collect();
         if !paused() {
             let root = some_root(ctx);
@@ -352,6 +558,7 @@ impl Plugin for WakaTime {
             if !beats.is_empty() || (events.contains(&Event::Scheduled) && stored(PENDING).is_some()) {
                 self.send(beats, root.as_deref());
             }
+            self.refresh_debug(root.as_deref());
             self.refresh_today(false, root.as_deref());
         }
         self.show();
@@ -368,6 +575,7 @@ mod tests {
     use openidea_plugin::mock::MockHost;
 
     use super::*;
+    use crate::log::Captured;
 
     const A: &str = "/project/src/a.rs";
     const B: &str = "/project/src/b.rs";
@@ -391,6 +599,8 @@ mod tests {
         fail: Option<Error>,
         /// Ends a run at once with (exit code, stdout); `None` keeps it running.
         answer: Option<Answer>,
+        /// How long each wait was allowed to take (ms).
+        waits: Vec<u32>,
     }
 
     #[derive(Clone, Default)]
@@ -404,13 +614,23 @@ mod tests {
             self.started().into_iter().filter(|s| s.args.first().map(String::as_str) == Some("--entity")).collect()
         }
         fn today_runs(&self) -> usize {
-            self.started().iter().filter(|s| s.args.first().map(String::as_str) == Some("--today")).count()
+            self.runs_of("--today")
+        }
+        fn runs_of(&self, first: &str) -> usize {
+            self.started().iter().filter(|s| s.args.first().map(String::as_str) == Some(first)).count()
+        }
+        fn waits(&self) -> Vec<u32> {
+            self.0.borrow().waits.clone()
         }
         fn fail(&self, e: Option<Error>) {
             self.0.borrow_mut().fail = e;
         }
         fn answer(&self, f: impl Fn(&[String]) -> Option<(i32, String)> + 'static) {
             self.0.borrow_mut().answer = Some(Box::new(f));
+        }
+        /// Ends run `id`, still going, with `status`.
+        fn end(&self, id: JobId, status: i32) {
+            self.0.borrow_mut().ended.push(Finished { id, status, stdout: String::new(), stderr: String::new() });
         }
     }
 
@@ -432,8 +652,9 @@ mod tests {
         fn reap(&mut self) -> Vec<Finished> {
             std::mem::take(&mut self.0.borrow_mut().ended)
         }
-        fn wait_for(&mut self, id: JobId, _timeout_ms: u32) -> Option<Finished> {
+        fn wait_for(&mut self, id: JobId, timeout_ms: u32) -> Option<Finished> {
             let mut s = self.0.borrow_mut();
+            s.waits.push(timeout_ms);
             let i = s.ended.iter().position(|f| f.id == id)?;
             Some(s.ended.remove(i))
         }
@@ -446,10 +667,16 @@ mod tests {
         });
     }
 
-    fn plugin(host: &MockHost, fake: &Fake) -> WakaTime {
-        let mut p = WakaTime::with_runner(Box::new(fake.clone()));
+    /// The plugin, activated, and what it writes to stderr (OpenIDEA's log).
+    fn plugin_logging(host: &MockHost, fake: &Fake) -> (WakaTime, Captured) {
+        let stderr = Captured::default();
+        let mut p = WakaTime::new(Box::new(fake.clone()), Box::new(stderr.clone()));
         p.activate(&host.context("whoisnaisu.wakatime")).unwrap();
-        p
+        (p, stderr)
+    }
+
+    fn plugin(host: &MockHost, fake: &Fake) -> WakaTime {
+        plugin_logging(host, fake).0
     }
 
     fn caret(path: &str, line: u32, col: u32) -> Event {
@@ -607,13 +834,115 @@ mod tests {
         p.handle_events(&[Event::FileSaved(A.into())], &host.invocation());
         p.handle_events(&[], &host.invocation());
         assert_eq!(status_text(&host), "WakaTime: offline, queued");
-        assert!(host.output()[OUTPUT].contains("queued"));
+        assert!(host.output()[log::OUTPUT].contains("queued"));
+
+        fake.answer(|args| (args[0] == "--entity").then(|| (cli::EXIT_CONFIG_PARSE, String::new())));
+        p.handle_events(&[Event::FileSaved(A.into())], &host.invocation());
+        p.handle_events(&[], &host.invocation());
+        assert_eq!(status_text(&host), "WakaTime: config file error");
 
         fake.answer(|args| (args[0] == "--entity").then(|| (1, String::new())));
         p.handle_events(&[Event::FileSaved(A.into())], &host.invocation());
         p.handle_events(&[], &host.invocation());
         assert_eq!(status_text(&host), "WakaTime: error");
-        assert!(host.output()[OUTPUT].contains("exited with 1"));
+        assert!(host.output()[log::OUTPUT].contains("exited with 1"));
+    }
+
+    #[test]
+    fn problems_reach_openideas_log_once_while_they_last() {
+        let host = MockHost::install();
+        let fake = Fake::default();
+        let (mut p, stderr) = plugin_logging(&host, &fake);
+        fake.answer(|args| (args[0] == "--entity").then(|| (cli::EXIT_API, String::new())));
+        for path in [A, B, A] {
+            p.handle_events(&[Event::FileSaved(path.into())], &host.invocation());
+            p.handle_events(&[], &host.invocation());
+        }
+        fake.answer(|args| (args[0] == "--entity").then(|| (1, String::new())));
+        p.handle_events(&[Event::FileSaved(B.into())], &host.invocation());
+        p.handle_events(&[], &host.invocation());
+        assert_eq!(
+            stderr.text(),
+            "[WakaTime][WARN] wakatime-cli queued heartbeats to send later (exit code 102)\n\
+             [WakaTime] (the line above came 2 more times)\n\
+             [WakaTime][ERROR] wakatime-cli exited with 1: exit code 1\n",
+            "warnings and errors only while debug is off"
+        );
+    }
+
+    #[test]
+    fn debug_turns_on_the_shared_switch_and_logs_each_run() {
+        let host = MockHost::install();
+        let fake = Fake::default();
+        all_ok(&fake, "5 mins");
+        let (mut p, stderr) = plugin_logging(&host, &fake);
+        host.answer_next_prompt(Some(&["on"]));
+        let message = p.run_command("debug", &host.invocation(), None).unwrap();
+        assert_eq!(message.as_deref(), Some(DEBUG_ON));
+        assert_eq!(fake.started()[0].args, ["--config-write", "debug=true"]);
+        assert_eq!(host.storage()[DEBUG], "true");
+
+        p.handle_events(&[Event::FileSaved(A.into())], &host.invocation());
+        p.handle_events(&[], &host.invocation());
+        let log = stderr.text();
+        assert!(log.contains("[WakaTime][INFO] debug logging on (openidea/"), "{log}");
+        assert!(log.contains(&format!("[WakaTime][DEBUG] running wakatime-cli --entity {A} --time ")), "{log}");
+        assert!(log.contains("[WakaTime][DEBUG] wakatime-cli (heartbeats) ended with exit code 0"), "{log}");
+        assert!(log.contains("[WakaTime][DEBUG] wakatime-cli (today's total) ended with exit code 0; stdout: 5 mins"));
+        assert_eq!(fake.runs_of("--config-read"), 0, "just written: not read back soon");
+
+        // A new instance, as after a restart, keeps it on; then it is turned off.
+        let (mut p, stderr) = plugin_logging(&host, &fake);
+        assert!(stderr.text().contains("[WakaTime][DEBUG] started: openidea/"));
+        host.answer_next_prompt(Some(&["off"]));
+        let message = p.run_command("debug", &host.invocation(), None).unwrap();
+        assert_eq!(message.as_deref(), Some(DEBUG_OFF));
+        assert_eq!(fake.started().last().unwrap().args, ["--config-write", "debug=false"]);
+        assert_eq!(host.storage()[DEBUG], "false");
+        assert!(stderr.text().ends_with("[WakaTime][INFO] debug logging off\n"));
+
+        host.answer_next_prompt(None);
+        let runs = fake.started().len();
+        assert_eq!(p.run_command("debug", &host.invocation(), None), Ok(None));
+        assert_eq!(fake.started().len(), runs, "dismissed: nothing written");
+    }
+
+    #[test]
+    fn the_debug_switch_is_read_from_the_config_file_now_and_then() {
+        let host = MockHost::install();
+        let fake = Fake::default();
+        fake.answer(|args| Some((0, if args[0] == "--config-read" { "true\n".into() } else { String::new() })));
+        let (mut p, stderr) = plugin_logging(&host, &fake);
+        p.handle_events(&[Event::FileOpened(A.into())], &host.invocation());
+        p.handle_events(&[Event::FileOpened(B.into())], &host.invocation());
+        assert_eq!(host.storage()[DEBUG], "true");
+        assert!(stderr.text().contains("[WakaTime][INFO] debug logging on"));
+        assert_eq!(fake.runs_of("--config-read"), 1, "at most every ten minutes");
+        let read = fake.started().into_iter().find(|s| s.args[0] == "--config-read").unwrap();
+        assert_eq!(read.args, ["--config-read", "debug"]);
+
+        // A key with no value: wakatime-cli ends with EXIT_CONFIG_READ, and debug is off.
+        storage::set(DEBUG_AT, "0").unwrap();
+        fake.answer(|args| {
+            Some(if args[0] == "--config-read" { (cli::EXIT_CONFIG_READ, String::new()) } else { (0, String::new()) })
+        });
+        p.handle_events(&[Event::FileOpened(A.into())], &host.invocation());
+        p.handle_events(&[], &host.invocation());
+        assert_eq!(host.storage()[DEBUG], "false");
+    }
+
+    #[test]
+    fn debug_logging_never_shows_the_api_key() {
+        let host = MockHost::install();
+        storage::set(DEBUG, "true").unwrap();
+        let fake = Fake::default();
+        all_ok(&fake, "3 mins");
+        let (mut p, stderr) = plugin_logging(&host, &fake);
+        host.answer_next_prompt(Some(&["waka_AAAAAAAA"]));
+        p.run_command("set-api-key", &host.invocation(), None).unwrap();
+        let log = stderr.text();
+        assert!(log.contains("[WakaTime][DEBUG] running wakatime-cli --config-write api_key=<hidden>"), "{log}");
+        assert!(!log.contains("waka_") && !host.output()[log::OUTPUT].contains("waka_"));
     }
 
     #[test]
@@ -644,7 +973,7 @@ mod tests {
         assert_eq!(message.as_deref(), Some("WakaTime API key saved in wakatime-cli's config file."));
         assert_eq!(fake.started()[0].args, ["--config-write", "api_key=waka_AAAAAAAA"]);
         assert_eq!(status_text(&host), "WakaTime: 3 mins");
-        assert!(!host.output().get(OUTPUT).is_some_and(|log| log.contains("waka_")), "the key is never logged");
+        assert!(!host.output().get(log::OUTPUT).is_some_and(|log| log.contains("waka_")), "the key is never logged");
     }
 
     #[test]
@@ -671,6 +1000,36 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_settings_write_stays_within_the_waiting_budget() {
+        let host = MockHost::install();
+        // Runs that don't end while waited for.
+        let fake = Fake::default();
+        let (mut p, stderr) = plugin_logging(&host, &fake);
+        host.answer_next_prompt(Some(&["waka_AAAAAAAA"]));
+        let message = p.run_command("set-api-key", &host.invocation(), None).unwrap();
+        assert_eq!(message.as_deref(), Some("Saving the WakaTime API key…"));
+        assert_eq!(fake.waits(), [WAIT_BUDGET_MS], "one wait, cut to the budget");
+        assert_eq!(fake.today_runs(), 0, "no time is left to wait for today's total");
+
+        // It fails later: the next call says so.
+        fake.end(1, 111);
+        p.handle_events(&[], &host.invocation());
+        assert!(stderr.text().contains("[WakaTime][ERROR] wakatime-cli could not save the API key: exit code 111"));
+    }
+
+    #[test]
+    fn every_call_has_its_own_waiting_budget() {
+        let host = MockHost::install();
+        let fake = Fake::default();
+        let mut p = plugin(&host, &fake);
+        p.run_command("refresh-today", &host.invocation(), None).unwrap();
+        // The first run is still going: the command asks again only once it ended.
+        fake.end(1, 0);
+        p.run_command("refresh-today", &host.invocation(), None).unwrap();
+        assert_eq!(fake.waits(), [QUICK_WAIT_MS, QUICK_WAIT_MS]);
+    }
+
+    #[test]
     fn pausing_stops_heartbeats_until_resumed() {
         let host = MockHost::install();
         let fake = Fake::default();
@@ -686,15 +1045,13 @@ mod tests {
     }
 
     #[test]
-    fn settings_hide_the_item_and_turn_on_verbose() {
+    fn the_setting_hides_the_item() {
         let host = MockHost::install();
         let fake = Fake::default();
         let mut p = plugin(&host, &fake);
         host.set_setting("statusBar", "false");
-        host.set_setting("verbose", "true");
         p.handle_events(&[Event::EditorFocused(Some(A.into()))], &host.invocation());
         assert!(!host.status_items().contains_key(status::ITEM));
-        assert!(has(&fake.heartbeat_runs()[0].args, "--verbose"));
     }
 
     #[test]
@@ -729,5 +1086,11 @@ mod tests {
         }
         assert_eq!(fake.heartbeat_runs().len(), HEARTBEAT_RUNS);
         assert_eq!(heartbeat::decode_heartbeats(&host.storage()[PENDING]).len(), 2);
+    }
+
+    #[test]
+    fn the_log_shows_arguments_with_the_key_hidden() {
+        let args = ["--config-write", "api_key=waka_AAAAAAAA", "--entity", "/a b/c.rs"].map(str::to_owned);
+        assert_eq!(shown_args(&args), r#"--config-write api_key=<hidden> --entity "/a b/c.rs""#);
     }
 }
